@@ -1,12 +1,14 @@
 """Behavior and disclosure tests using a temporary Antigravity data directory."""
 
+import base64
+import io
 import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -64,6 +66,11 @@ class MonitorTests(unittest.TestCase):
         with patch.object(monitor.time, "time", return_value=START + seconds):
             return self.reader.snapshot(cid, monitor.DEFAULT_QUIET, include_choices=False)
 
+    def hover(self, cid, seconds):
+        wire = dot_state.badge(self.snapshot(cid, seconds), details=True)
+        code, payload = wire.split("\t")
+        return code, base64.b64decode(payload, validate=True).decode("utf-8")
+
     def test_idle_time_boundaries(self):
         cid, _ = self.add_chat("RUNNING", [step("USER_INPUT", 0)])
         for seconds, result in (
@@ -88,6 +95,10 @@ class MonitorTests(unittest.TestCase):
             ],
         )
         self.assertEqual(dot_state.badge(self.snapshot(cid, 1800)), "stalled|1800")
+        code, detail = self.hover(cid, 1800)
+        self.assertEqual(code, "retry-recorded")
+        self.assertIn("EOF", detail)
+        self.assertIn("第 3 次尝试", detail)
         with log.open("a", encoding="utf-8") as stream:
             stream.write(
                 json.dumps(
@@ -115,6 +126,52 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(dot_state.badge(self.snapshot(cid, 30)), expected)
         cid, _ = self.add_chat("IDLE", [step("USER_INPUT", 0), err], start=20)
         self.assertEqual(self.snapshot(cid, 21)["errors"], 0)
+
+    def test_retry_requires_evidence_and_silence_alone_is_inconclusive(self):
+        for message, expected in (
+            ("request timed out on attempt 1", "retry"),  # Legacy code for Recent error
+            ("request timed out on attempt 2", "retry-recorded"),
+            ("request timed out; will not retry", "retry"),
+        ):
+            with self.subTest(message=message):
+                cid, _ = self.add_chat("RUNNING", [
+                    step("USER_INPUT", 0), step("ERROR_MESSAGE", 5, content=message)
+                ])
+                self.assertEqual(self.hover(cid, 6)[0], expected)
+        cid, _ = self.add_chat("RUNNING", [
+            step("USER_INPUT", 0),
+            step("PLANNER_RESPONSE", 5, tool_calls=[{"name": "read_file"}]),
+        ])
+        code, detail = self.hover(cid, 305)
+        self.assertEqual(code, "stalled|300")
+        self.assertIn("尚无停止记录", detail)
+        self.assertIn("工具", detail)
+
+    def test_details_protocol_reports_only_safe_current_turn_evidence(self):
+        cid, _ = self.add_chat("IDLE", [
+            step("USER_INPUT", 0, content=MARKER),
+            step("ERROR_MESSAGE", 1, content="HTTP 403"),
+            step("USER_INPUT", 10, content=MARKER),
+            step("PLANNER_RESPONSE", 11, status="ERROR", error="HTTP 429 " + MARKER),
+            step("ERROR_MESSAGE", 12, error="attempt 2: HTTP 429 " + MARKER),
+            step("PLANNER_RESPONSE", 13, status="DONE", content=MARKER),
+        ], start=10)
+        self.assertEqual(self.snapshot(cid, 14)["errors"], 1)
+        with (
+            patch.object(dot_state, "Reader", return_value=self.reader),
+            patch.object(sys, "argv", ["dot_state.py", "--details"]),
+            patch.object(sys, "stdin", io.StringIO(cid + "\n")),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            dot_state.main()
+        line, = output.getvalue().splitlines()
+        code, payload = line.split("\t")
+        detail = base64.b64decode(payload, validate=True).decode("utf-8")
+        self.assertEqual(code, "finished")
+        for evidence in ("HTTP 429", "第 2 次尝试", "之后有新进展"):
+            self.assertIn(evidence, detail)
+        for secret in ("HTTP 403", MARKER, cid, str(self.data)):
+            self.assertNotIn(secret, detail)
 
     def test_monitored_chat_and_private_fields(self):
         other, _ = self.add_chat("RUNNING")

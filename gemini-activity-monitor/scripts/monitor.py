@@ -53,22 +53,55 @@ def epoch(value):
         return None
 
 
+HTTP_CAUSES = {
+    400: "Service rejected the request",
+    401: "Authentication failed",
+    403: "Service denied access",
+    408: "Request timed out",
+    413: "Request is too large",
+    429: "Service rate limit reached",
+    500: "Internal service error",
+    502: "Bad gateway",
+    503: "Service unavailable",
+    504: "Gateway timed out",
+}
+HTTP_CODE = re.compile(
+    r"\b(?:https?(?:/\d(?:\.\d)?)?(?:\s+(?:error|status(?:\s+code)?))?|status(?:\s+code)?)"
+    r"[\s:=\"']+(?P<code>[45]\d{2})\b", re.I
+)
+ATTEMPT = re.compile(r"\battempt\s*[:#]?\s*(\d{1,4})\b", re.I)
+RETRY = re.compile(r"\b(?:retrying|will retry|scheduling (?:a )?retry|retry scheduled)\b", re.I)
+NO_RETRY = re.compile(r"\b(?:not (?:currently )?retrying|never retrying|no retry scheduled|retrying (?:is )?disabled)\b", re.I)
+PROGRESS_KINDS = {"input", "tool", "reply", "progress", "tool_result", "tool_warning"}
+
+
 def error_label(message):
-    text = message.lower()
+    text = message.lower().replace("_", " ")
     for needle, title in (
         ("unexpected eof", "Response stream ended early (EOF)"),
         ("forcibly closed", "Remote host closed the connection"),
         ("connection reset", "Connection reset"),
+        ("connection refused", "Connection refused"),
+        ("no such host", "Host name lookup failed"),
+        ("name resolution", "Host name lookup failed"),
+        ("timed out", "Request timed out"),
         ("timeout", "Request timed out"),
         ("deadline exceeded", "Request timed out"),
-        ("resource_exhausted", "Service quota or capacity reached"),
-        ("permission_denied", "Service denied access"),
-        ("cancel", "Execution canceled"),
+        ("resource exhausted", "Service quota or capacity reached"),
+        ("quota exceeded", "Service quota or capacity reached"),
+        ("rate limit", "Service rate limit reached"),
+        ("too many requests", "Service rate limit reached"),
+        ("unauthenticated", "Authentication failed"),
+        ("permission denied", "Service denied access"),
+        ("service unavailable", "Service unavailable"),
+        ("context canceled", "Request canceled"),
+        ("context cancelled", "Request canceled"),
         ("eof", "Connection ended early (EOF)"),
     ):
         if needle in text:
             return title
-    return "Antigravity reported an execution error"
+    http = HTTP_CODE.search(text)
+    return HTTP_CAUSES.get(int(http["code"]), "Service returned an HTTP error") if http else "Antigravity reported an execution error"
 
 
 def event(at, kind, label, detail=""):
@@ -83,28 +116,31 @@ def describe_step(row):
     body = row.get("content") or ""
     if not isinstance(body, str):
         body = ""
+    if kind in ("GENERIC", "ERROR_MESSAGE", "SYSTEM_MESSAGE") and any(
+        str(value).strip().lower().rstrip(".") in ("user canceled agent execution", "user cancelled agent execution")
+        for value in (body, row.get("error"))
+    ):
+        return event(at, "cancel", "User canceled execution")
     if kind == "SYSTEM_MESSAGE":
         return None
-    if (
-        "CANCEL" in status
-        or "CANCEL" in kind
-        or (
-            kind in ("GENERIC", "ERROR_MESSAGE")
-            and body.strip().lower() == "user cancelled agent execution."
-        )
-    ):
+    if status in ("CANCELED", "CANCELLED") or kind in ("CANCEL", "CANCELED", "CANCELLED"):
         return event(at, "cancel", "Execution canceled")
-    if any(
-        x in status or x in kind
-        for x in ("WAITING_FOR_USER", "PENDING_APPROVAL", "AWAITING_APPROVAL")
-    ):
+    if waits_for_input(status) or waits_for_input(kind):
         return event(at, "waiting", "Waiting for input")
+    if status in ("RETRYING", "RETRY_SCHEDULED") or kind in ("RETRY", "RETRYING", "RETRY_SCHEDULED"):
+        return event(at, "retry", "Retry recorded")
     if kind == "ERROR_MESSAGE" or status in ("ERROR", "FAILED"):
         err = str(row.get("error") or body)
-        attempt = re.search(r"\battempt\s+(\d+)", err, re.IGNORECASE)
-        return event(
-            at, "error", error_label(err), f"Attempt {attempt[1]}" if attempt else ""
-        )
+        attempt = ATTEMPT.search(err)
+        http = HTTP_CODE.search(err)
+        parts = []
+        if http:
+            parts.append("HTTP " + http["code"])
+        if attempt:
+            parts.append("Attempt " + attempt[1])
+        item = event(at, "error", error_label(err), " · ".join(parts))
+        item["retry_recorded"] = bool((attempt and int(attempt[1]) > 1) or (RETRY.search(err) and not NO_RETRY.search(err)))
+        return item
     if kind == "USER_INPUT":
         return event(at, "input", "Request received")
     if kind == "PLANNER_RESPONSE":
@@ -130,15 +166,17 @@ def describe_step(row):
         if status == "DONE":
             return event(at, "progress", "Model step finished")
     if kind == "GENERIC":
+        if body.strip().lower() in ("heartbeat", "keepalive", "keep-alive"):
+            return None
         completed = re.search(r"Completed At:\s*(\S+)", body[:750])
         if completed:
             at = epoch(completed[1]) or at
-        rc = re.search(r"Command exited with code\s+(-?\d+)", body[:1800], re.IGNORECASE)
+        rc = re.search(r"^Command exited with code[ \t]+(-?\d{1,10})\.?\s*$", body[:1800], re.I | re.M)
         if rc:
             return event(
                 at,
                 "tool_result" if rc[1] == "0" else "tool_warning",
-                "Command finished",
+                "Command finished" if rc[1] == "0" else "Command returned a nonzero exit code",
                 "Exit code " + rc[1],
             )
         if "running as a background task" in body[:650].lower():
@@ -158,6 +196,7 @@ def read_events(path):
     events = []
     calls = 0
     turn_at = None
+    previous_planner_error = None
     for line in lines:
         try:
             row = json.loads(line)
@@ -170,56 +209,95 @@ def read_events(path):
             events.clear()
             calls = 0
         item = describe_step(row)
-        if item:
+        # Antigravity logs a failed planner step followed by an ERROR_MESSAGE
+        # wrapping the same error with the actual attempt number.
+        err = row.get("error")
+        if (item and row.get("type") == "ERROR_MESSAGE" and previous_planner_error
+                and isinstance(err, str) and previous_planner_error in err and events):
+            events[-1] = item
+        elif item:
             events.append(item)
+        previous_planner_error = (
+            err if row.get("type") == "PLANNER_RESPONSE" and item
+            and item["kind"] == "error" and isinstance(err, str) else None
+        )
         if isinstance(row.get("tool_calls"), list):
             calls += len(row["tool_calls"])
     return events, calls, turn_at, size > TAIL_BYTES and turn_at is None
+
+
+def waits_for_input(state):
+    return any(marker in state for marker in (
+        "WAITING_FOR_USER", "WAITING_FOR_INPUT", "AWAITING_INPUT", "AWAITING_USER", "INPUT_REQUIRED",
+        "WAITING_FOR_APPROVAL", "AWAITING_APPROVAL", "PENDING_APPROVAL", "APPROVAL_REQUIRED",
+    ))
 
 
 def classify(row, events, now, quiet, service, progress):
     raw = str(row.get("status") or "").upper().removeprefix("CASCADE_RUN_STATUS_")
     last = events[-1] if events else {}
     last_kind = last.get("kind")
-    elapsed = max(0, int(now - progress)) if progress is not None else 0
-    if any(x in raw for x in ("WAIT", "APPROVAL", "INPUT_REQUIRED")):
-        return "warn", "Waiting for input", "Antigravity is waiting for input or approval."
-    if raw in ("CANCELED", "CANCELLED", "STOPPED") or last_kind == "cancel" or row.get("killed"):
+    if raw in ("CANCELED", "CANCELLED", "STOPPED") or row.get("killed"):
         return "muted", "Stopped", "Antigravity recorded a cancellation or stop."
     if raw in ("ERROR", "FAILED"):
-        return "bad", "Failed", last.get("label", "Antigravity marked the run as failed.")
-    if raw in ("RUNNING", "PENDING", "QUEUED", "STARTING"):
+        return "bad", "Failed", "Antigravity marked the run as failed."
+    if last_kind == "cancel":
+        return "muted", "Stopped", "The last event in this turn records a cancellation."
+    if raw in ("DONE", "COMPLETED") and not row.get("not_fully_idle"):
+        if last_kind == "reply":
+            return "ok", "Turn complete", "The model replied and the index marks the run complete."
+        return "muted", "Run ended", "The index marks the run complete. The available events do not confirm a final reply."
+    if waits_for_input(raw) or (last_kind == "waiting" and raw in ("RUNNING", "RETRYING", "WAITING")):
+        return "warn", "Waiting for input", "Antigravity is waiting for input or approval."
+    if raw in ("PENDING", "QUEUED", "STARTING"):
+        return "live", raw.title(), "The conversation index reports this stage. Model execution has yet to be confirmed."
+    if raw in ("WAITING_FOR_TOOL", "AWAITING_TOOL"):
+        return "live", "Waiting for tool", "The conversation index explicitly reports a tool wait."
+    if raw == "WAITING":
+        return "warn", "Waiting", "The index reports a wait. The reason is unspecified."
+    if raw in ("RUNNING", "RETRYING"):
         if service is False:
-            return (
-                "bad",
-                "Service offline",
-                "The conversation is marked as running, but the language service is missing from this Windows session.",
-            )
-        if last_kind == "waiting":
-            return "warn", "Waiting for input", "The latest event requests user input."
+            return "warn", "Service not detected", "The index still reports activity. The language service was absent at the last process check."
+        last_at = last.get("at")
+        recent_event = last_at is not None and 0 <= now - last_at < quiet
+        if raw == "RETRYING" or (recent_event and (last_kind == "retry" or last.get("retry_recorded"))):
+            return "late", "Retry recorded", "Antigravity recorded a retry or a subsequent attempt."
+        if last_kind == "error" and recent_event:
+            return "late", "Recent error", last["label"] + ". The index still reports activity."
+        if progress is None or not events:
+            return "muted", "Activity unverified", "The index reports activity. There is insufficient current-turn event history to assess progress."
+        elapsed = max(0, int(now - progress))
         if elapsed >= quiet:
             note = f"No new progress recorded for {elapsed // 60}m {elapsed % 60}s."
             if last_kind == "error":
                 note += f" Latest error: {last['label']}."
-            note += " Antigravity still marks this run as active."
+            elif last_kind == "tool":
+                note += " A tool call is on record. Its result has yet to appear."
+            elif last_kind == "input":
+                note += " The request was received. No model or tool progress is recorded yet."
+            note += " The index still reports activity. The log provides no confirmation of a stop."
             if elapsed >= 6 * quiet:
                 return "stalled", "Possibly stalled", note
             if elapsed >= 3 * quiet:
                 return "late", "Still no progress", note
             return "warn", "No progress", note
-        if last_kind == "error":
-            return "late", "Recent error", last["label"] + ". Antigravity still marks this run as active."
         if last_kind == "tool":
-            return "live", "Running tool", last.get("detail") or "Waiting for the tool to return."
-        return "live", "Running", "Waiting for the next recorded model or tool event."
+            return "live", "Running tool", "A tool call was recorded. Its result is pending."
+        if last_kind == "tool_result" and last["label"] == "Background task started":
+            return "live", "Background tool started", "A tool reported starting a background task. Its outcome is pending."
+        if last_kind == "input":
+            return "live", "Awaiting first progress", "The request was received. The first model or tool event is pending."
+        return "live", "Running", "The index reports activity and the last recorded progress is recent."
     if raw in ("IDLE", "DONE", "COMPLETED"):
-        if last_kind == "error":
-            return "bad", "Stopped after an error", last["label"]
         if row.get("not_fully_idle"):
-            return "warn", "Background activity", "The main conversation is idle. Background work is still active."
+            return "warn", "Background activity", "The index marks the main conversation idle and background activity outstanding."
+        if last_kind == "error":
+            return "bad", "Stopped after an error", "The index is idle and the last recorded event was an execution error."
         if last_kind == "reply":
             return "ok", "Turn complete", "The model has replied and the main conversation is idle."
-        return "muted", "Idle", "The conversation is idle. A final reply for this turn has yet to be recorded."
+        if last_kind == "waiting":
+            return "muted", "Idle", "The index is idle. The last event requested input. Its current disposition is unknown."
+        return "muted", "Idle", "The index is idle. The available events do not confirm the outcome of this turn."
     return "muted", "Status unknown", "Antigravity reported an unrecognized state."
 
 
@@ -340,7 +418,7 @@ class Reader:
                 self.cache[ident] = signature, data
             events, calls, turn_at, partial = self.cache[ident][1]
             available = True
-        except FileNotFoundError:
+        except OSError:
             events, calls, turn_at, partial = [], 0, None, False
             available = False
         started = epoch(row.get("last_user_input_time"))
@@ -351,9 +429,7 @@ class Reader:
             events, calls, partial = [], 0, False
         now = time.time()
         service = self.service()
-        stamps = [
-            e["at"] for e in events if e["at"] and e["kind"] not in ("error", "waiting", "cancel")
-        ]
+        stamps = [e["at"] for e in events if e["at"] and e["kind"] in PROGRESS_KINDS]
         if started:
             stamps.append(started)
         progress = max(stamps, default=None)
@@ -362,6 +438,24 @@ class Reader:
             note += " No readable event log is available yet."
         if partial:
             note += " Counts cover only the most recent part of the log."
+        last_error = None
+        error_recovered = False
+        last_progress_event = None
+        for item in events:
+            if item["kind"] in ("error", "tool_warning"):
+                last_error = item
+                error_recovered = False
+            elif item["kind"] in PROGRESS_KINDS and last_error:
+                error_recovered = True
+            if (item["kind"] in PROGRESS_KINDS and item["at"] and
+                    (last_progress_event is None or item["at"] >= last_progress_event["at"])):
+                last_progress_event = item
+        if last_error and last_error["label"] not in note:
+            when = clock(last_error["at"])
+            detail = f" ({last_error['detail']})" if last_error["detail"] else ""
+            note += f" Last logged issue at {when}: {last_error['label']}{detail}."
+        if error_recovered:
+            note += " Subsequent model or tool activity was recorded."
         return {
             "id": ident,
             "title": row["title"] or ident[:8],
@@ -372,6 +466,13 @@ class Reader:
             "raw": row["status"],
             "service": service,
             "progress": progress,
+            "quiet_seconds": quiet,
+            "last_progress_event": last_progress_event,
+            "last_event": events[-1] if events else None,
+            "last_error": last_error,
+            "error_recovered": error_recovered,
+            "log_available": available,
+            "partial": partial,
             "calls": calls,
             "errors": sum(e["kind"] == "error" for e in events),
             "events": events[-55:],
